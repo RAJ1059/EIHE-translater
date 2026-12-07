@@ -911,6 +911,15 @@ def break_aling_segments(
             # if "end" in char:
             #     end = char["end"]
 
+            # Don't split inside decimals/thousands like "3.5" or "1.000"
+            if char['char'] in (".", ",") and 0 < num < len(
+                segment['chars']
+            ) - 1:
+                prev_c = segment['chars'][num - 1].get("char") or ""
+                next_c = segment['chars'][num + 1].get("char") or ""
+                if prev_c.isdigit() and next_c.isdigit():
+                    continue
+
             # Break by character
             if char['char'] in break_characters_list:
 

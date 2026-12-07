@@ -151,7 +151,7 @@ def transcribe_speech(
     batch_size,
     SOURCE_LANGUAGE,
     literalize_numbers=True,
-    segment_duration_limit=15,
+    segment_duration_limit=8,
 ):
     """
     Transcribe speech using a whisper model.
@@ -321,6 +321,96 @@ def align_speech(audio, result):
     del model_a
     gc.collect()
     torch.cuda.empty_cache()  # noqa
+    return result
+
+
+def refine_segment_boundaries(
+    result,
+    audio_path,
+    start_search=(0.3, 1.0),
+    end_search=(1.0, 0.3),
+    min_duration=0.2,
+):
+    """
+    Snap each segment's start/end to the real speech onset/offset measured
+    from the audio energy, so the dubbed voice opens and closes with the
+    speaker's lips and the real pauses between phrases are preserved.
+
+    Whisper's chunk boundaries are loose (padded, merged up to the chunk
+    limit); the TTS clip is placed at segment["start"] and sped up to fit
+    segment["end"], so imprecise boundaries cause visible lip/pause drift.
+    The segment list is modified in place and also returned.
+    """
+    import numpy as np
+
+    segments = result.get("segments", [])
+    if not segments or not audio_path or not os.path.exists(audio_path):
+        return result
+
+    try:
+        import librosa
+
+        sr = 16000
+        hop = 160  # 10 ms
+        y, _ = librosa.load(audio_path, sr=sr, mono=True)
+        rms = librosa.feature.rms(
+            y=y, frame_length=400, hop_length=hop
+        )[0]
+        if rms.size == 0 or rms.max() <= 0:
+            return result
+
+        floor = float(np.percentile(rms, 20))
+        high = float(np.percentile(rms, 90))
+        threshold = floor + 0.15 * max(high - floor, 1e-6)
+        active = rms > threshold
+        n_frames = len(active)
+
+        def to_frame(t):
+            return min(max(int(t * 100), 0), n_frames)
+
+        prev_end = 0.0
+        changed = 0
+        for i, seg in enumerate(segments):
+            start, end = float(seg["start"]), float(seg["end"])
+            next_start = (
+                float(segments[i + 1]["start"])
+                if i + 1 < len(segments) else n_frames / 100.0
+            )
+
+            # onset: first active frame near the original start
+            a = to_frame(max(prev_end, start - start_search[0]))
+            b = to_frame(start + start_search[1])
+            idx = np.where(active[a:b])[0]
+            new_start = (a + idx[0]) / 100.0 if idx.size else start
+
+            # offset: last active frame near the original end
+            c = to_frame(max(new_start, end - end_search[0]))
+            d = to_frame(min(next_start, end + end_search[1]))
+            # stricter, per-segment threshold (20% of this segment's own
+            # speech level) so trailing noise/music isn't treated as speech
+            seg_rms = rms[to_frame(new_start):to_frame(end)]
+            local_thr = (
+                max(threshold, 0.2 * float(np.percentile(seg_rms, 90)))
+                if seg_rms.size else threshold
+            )
+            idx = np.where(rms[c:d] > local_thr)[0]
+            new_end = (c + idx[-1] + 1) / 100.0 if idx.size else end
+
+            if new_end - new_start < min_duration:
+                new_start, new_end = start, end
+
+            if abs(new_start - start) > 0.02 or abs(new_end - end) > 0.02:
+                changed += 1
+            seg["start"], seg["end"] = round(new_start, 3), round(new_end, 3)
+            prev_end = seg["end"]
+
+        logger.info(
+            f"Refined boundaries of {changed}/{len(segments)} segments "
+            "to the detected speech onset/offset."
+        )
+    except Exception as error:
+        logger.error(f"Boundary refinement skipped: {str(error)}")
+
     return result
 
 

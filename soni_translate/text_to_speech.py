@@ -89,16 +89,30 @@ def pad_array(array, sr):
     if not array.shape[0]:
         raise ValueError("The generated audio does not contain any data")
 
-    valid_indices = np.where(np.abs(array) > 0.001)[0]
-
-    if len(valid_indices) == 0:
-        logger.debug(f"No valid indices: {array}")
+    mono = np.mean(array, axis=1) if len(array.shape) > 1 else array
+    peak = np.max(np.abs(mono))
+    if peak < 0.005:
         return array
 
     try:
-        pad_indice = int(0.1 * sr)
-        start_pad = max(0, valid_indices[0] - pad_indice)
-        end_pad = min(len(array), valid_indices[-1] + 1 + pad_indice)
+        # High precision speech onset/offset detection:
+        # Compute RMS energy over 10ms windows to eliminate MP3 dithering artifacts
+        threshold = max(0.005, peak * 0.015)
+        window = max(1, int(sr * 0.01))
+        rms = np.sqrt(np.convolve(mono**2, np.ones(window)/window, mode='same'))
+        active = np.where(rms > threshold)[0]
+
+        if len(active) == 0:
+            return array
+
+        # Exact lip-sync buffers:
+        # 5ms leading buffer ensures audio sounds the exact frame lips open without click/pop
+        start_buffer = int(0.005 * sr)
+        # 20ms trailing buffer preserves clean phoneme release without trailing silence
+        end_buffer = int(0.020 * sr)
+
+        start_pad = max(0, active[0] - start_buffer)
+        end_pad = min(len(array), active[-1] + 1 + end_buffer)
         padded_array = array[start_pad:end_pad]
         return padded_array
     except Exception as error:
@@ -112,9 +126,19 @@ def pad_array(array, sr):
 
 
 def edge_tts_voices_list():
+    cache_file = os.path.join(os.path.dirname(__file__), "edge_tts_voices_cache.json")
+    if os.path.exists(cache_file):
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if cached and isinstance(cached, list):
+                return cached
+        except Exception as e:
+            logger.debug(f"Could not read voice cache: {e}")
+
     try:
         completed_process = subprocess.run(
-            ["edge-tts", "--list-voices"], capture_output=True, text=True
+            ["edge-tts", "--list-voices"], capture_output=True, text=True, timeout=5
         )
         lines = completed_process.stdout.strip().split("\n")
     except Exception as error:
@@ -141,15 +165,25 @@ def edge_tts_voices_list():
             "The list of Edge TTS voices could not be obtained, "
             "switching to an alternative method"
         )
-        tts_voice_list = asyncio.new_event_loop().run_until_complete(
-            edge_tts.list_voices()
-        )
-        formatted_voices = sorted(
-            [f"{v['ShortName']}-{v['Gender']}" for v in tts_voice_list]
-        )
+        try:
+            tts_voice_list = asyncio.new_event_loop().run_until_complete(
+                asyncio.wait_for(edge_tts.list_voices(), timeout=5)
+            )
+            formatted_voices = sorted(
+                [f"{v['ShortName']}-{v['Gender']}" for v in tts_voice_list]
+            )
+        except Exception as error:
+            logger.debug(str(error))
 
     if not formatted_voices:
         logger.error("Can't get EDGE TTS - list voices")
+
+    if formatted_voices:
+        try:
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(formatted_voices, f, indent=2)
+        except Exception:
+            pass
 
     return formatted_voices
 
@@ -160,6 +194,9 @@ EDGE_TTS_MALE_PITCH = os.getenv("EDGE_TTS_MALE_PITCH", "+0Hz")
 
 import concurrent.futures
 
+MAX_NATIVE_SLOWDOWN_PCT = int(os.getenv("DUB_MAX_NATIVE_SLOWDOWN", "10"))
+
+
 def segments_egde_tts(filtered_edge_segments, TRANSLATE_AUDIO_TO, is_gui):
     segments = filtered_edge_segments.get("segments", [])
     if not segments:
@@ -169,7 +206,9 @@ def segments_egde_tts(filtered_edge_segments, TRANSLATE_AUDIO_TO, is_gui):
         speaker = segment["speaker"]  # noqa
         text = segment["text"]
         start = segment["start"]
+        end = segment.get("end", start + 5.0)
         tts_name = segment["tts_name"]
+        duration_true = max(0.5, float(end) - float(start))
 
         female_pitch = os.getenv("EDGE_TTS_FEMALE_PITCH", "+0Hz")
         male_pitch = os.getenv("EDGE_TTS_MALE_PITCH", "+0Hz")
@@ -177,37 +216,113 @@ def segments_egde_tts(filtered_edge_segments, TRANSLATE_AUDIO_TO, is_gui):
             female_pitch if tts_name.endswith("-Female") else male_pitch
         )
 
+        # Naturally pace TTS to match the video speaker's on-screen talking duration
+        words_count = max(1, len(text.split()))
+        est_dur = words_count / 2.7
+        if duration_true > est_dur * 1.15:
+            rate_pct = 0  # never slow the voice down
+        elif duration_true < est_dur * 0.90:
+            rate_pct = int(min(25, ((est_dur / duration_true) - 1.0) * 100))
+        else:
+            rate_pct = 0
+        rate_str = f"{rate_pct:+d}%"
+
         # make the tts audio
         filename = f"audio/{start}.ogg"
         temp_file = filename[:-3] + "mp3"
 
-        logger.info(f"{text} >> {filename}")
+        logger.info(f"{text} >> {filename} (rate: {rate_str})")
         try:
-            if is_gui:
+            def _synthesize(voice_name, attempts):
+                # Python API (works for any text, no shell quoting issues)
+                # with retries so transient Edge errors don't change voice.
                 async def _save():
                     last_err = None
-                    for attempt in range(4):
+                    for attempt in range(attempts):
                         try:
+                            if os.path.exists(temp_file):
+                                os.remove(temp_file)
                             comm = edge_tts.Communicate(
                                 text,
-                                "-".join(tts_name.split("-")[:-1]),
+                                voice_name,
+                                rate=rate_str,
                                 pitch=pitch,
                             )
                             await comm.save(temp_file)
-                            if os.path.exists(temp_file) and os.path.getsize(temp_file) > 0:
+                            if (
+                                os.path.exists(temp_file)
+                                and os.path.getsize(temp_file) > 0
+                            ):
                                 return
                         except Exception as e:
                             last_err = e
-                            await asyncio.sleep(1.0 * (attempt + 1))
-                    if last_err:
-                        raise last_err
+                            await asyncio.sleep(min(8.0, 1.0 * (attempt + 1)))
+                    raise last_err or TTS_OperationError(
+                        f"Edge TTS returned no audio for {voice_name}"
+                    )
 
                 asyncio.run(_save())
-            else:
-                # nest_asyncio.apply() if not is_gui else None
-                command = f'edge-tts -t "{text}" -v "{tts_name.replace("-Male", "").replace("-Female", "")}" --pitch="{pitch}" --write-media "{temp_file}"'
-                run_command(command)
+
+            voice_main = "-".join(tts_name.split("-")[:-1])
+            voice_used = voice_main
+            try:
+                _synthesize(voice_main, 8)
+            except Exception as primary_error:
+                # Keep the SAME gender: try other voices of the same locale
+                # and gender before the (female-only) gTTS fallback.
+                gender = "-Female" if tts_name.endswith("-Female") else "-Male"
+                locale = "-".join(tts_name.split("-")[:2])
+                alternatives = [
+                    v for v in edge_tts_voices_list()
+                    if v.endswith(gender) and v.startswith(locale)
+                    and v != tts_name
+                ][:3]
+                done = False
+                for alt in alternatives:
+                    try:
+                        logger.warning(
+                            f"Edge voice {tts_name} failed "
+                            f"({primary_error}); trying {alt}"
+                        )
+                        _synthesize("-".join(alt.split("-")[:-1]), 3)
+                        voice_used = "-".join(alt.split("-")[:-1])
+                        done = True
+                        break
+                    except Exception:
+                        continue
+                if not done:
+                    raise primary_error
             verify_saved_file_and_size(temp_file)
+
+            # Fit the speaker's speech window with NATIVE speaking rate:
+            # if the clip is clearly shorter than the window, re-synthesize
+            # slightly slower (sounds more natural than stretching audio).
+            try:
+                clip_dur = sf.info(temp_file).duration
+                target = duration_true - END_MARGIN
+                if rate_pct == 0 and target > 0.8 and clip_dur < 0.9 * target:
+                    native = max(
+                        -MAX_NATIVE_SLOWDOWN_PCT,
+                        int((clip_dur / target - 1.0) * 100),
+                    )
+                    if native <= -3:
+                        backup = temp_file + ".bak"
+                        os.replace(temp_file, backup)
+                        rate_str = f"{native:+d}%"
+                        try:
+                            _synthesize(voice_used, 3)
+                            verify_saved_file_and_size(temp_file)
+                            logger.info(
+                                f"Native rate {rate_str} for {filename} "
+                                f"({clip_dur:.2f}s -> window {target:.2f}s)"
+                            )
+                        except Exception:
+                            os.replace(backup, temp_file)
+                        finally:
+                            if os.path.exists(backup):
+                                os.remove(backup)
+            except Exception as rate_error:
+                logger.debug(f"Native rate fit skipped: {rate_error}")
 
             data, sample_rate = sf.read(temp_file)
             data = pad_array(data, sample_rate)
@@ -236,7 +351,7 @@ def segments_egde_tts(filtered_edge_segments, TRANSLATE_AUDIO_TO, is_gui):
         except Exception as error:
             error_handling_in_tts(error, segment, TRANSLATE_AUDIO_TO, filename)
 
-    max_workers = min(12, len(segments))
+    max_workers = min(3, len(segments))  # few parallel calls: avoids Edge rate-limit dropouts
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         list(tqdm(executor.map(process_single_segment, segments), total=len(segments)))
 
@@ -1182,6 +1297,14 @@ def audio_segmentation_to_voice(
     ]
 
 
+# Slowest tempo allowed when stretching a short clip. Kept close to 1.0 so
+# the voice never sounds noticeably slower than neighbouring segments.
+MIN_SLOWDOWN = float(os.getenv("DUB_MIN_SLOWDOWN", "0.92"))
+
+
+END_MARGIN = float(os.getenv("DUB_END_MARGIN", "0.10"))  # seconds
+
+
 def accelerate_segments(
     result_diarize,
     max_accelerate_audio,
@@ -1227,43 +1350,46 @@ def accelerate_segments(
         # Accelerate percentage
         acc_percentage = duration_tts / duration_true
 
-        # Smoth
+        # Smoth: only apply mild acceleration reduction if extra pause is wide,
+        # but NEVER steal pause to ensure speaker lip closure pause is respected.
         if acceleration_rate_regulation and acc_percentage >= 1.3:
             try:
                 next_segment = result_diarize["segments"][
                     min(max_count_segments_idx, i + 1)
                 ]
                 next_start = next_segment["start"]
-                next_speaker = next_segment["speaker"]
                 duration_with_next_start = next_start - start
 
                 if duration_with_next_start > duration_true:
                     extra_time = duration_with_next_start - duration_true
-
-                    if speaker == next_speaker:
-                        # half
-                        smoth_duration = duration_true + (extra_time * 0.5)
-                    else:
-                        # 7/10
-                        smoth_duration = duration_true + (extra_time * 0.7)
-                    logger.debug(
-                        f"Base acc: {acc_percentage}, "
-                        f"smoth acc: {duration_tts / smoth_duration}"
-                    )
-                    acc_percentage = max(1.2, (duration_tts / smoth_duration))
+                    smoth_duration = duration_true + min(0.3, extra_time * 0.25)
+                    acc_percentage = max(1.15, (duration_tts / smoth_duration))
 
             except Exception as error:
                 logger.error(str(error))
 
         if acc_percentage > 1.0:
-            # TTS is longer than the original segment duration. Speed up to match lip timing and preserve pauses.
-            acc_percentage = min(acc_percentage, max_accelerate_audio)
-            acc_percentage = round(acc_percentage, 2)
-        elif acc_percentage < 0.80:
-            # TTS is significantly shorter than the window. Slow down gently if natural.
-            acc_percentage = max(0.75, round(acc_percentage, 2))
+            # TTS is longer than the video speech duration.
+            # Speed up so audio finishes strictly before lip closure (end of segment), preserving pauses.
+            # finish slightly BEFORE the lips close (END_MARGIN) so the dub
+            # never keeps talking after the speaker stops.
+            target_dur = max(0.1, duration_true - END_MARGIN)
+            acc_percentage = min(duration_tts / target_dur, max_accelerate_audio)
+            acc_percentage = max(1.0, round(acc_percentage, 3))
+        elif acc_percentage < 1.0:
+            # TTS is shorter than video speaking window.
+            # Stretch audio smoothly so it covers the speaker's on-screen speech and stops when lips close,
+            # eliminating premature audio silence while lips are still moving.
+            target_dur = max(0.1, duration_true - 0.03)
+            # Slow the voice (pitch preserved) so it keeps speaking while
+            # the lips are still moving, limited to MIN_SLOWDOWN so it
+            # never sounds unnatural. Remaining gap stays as silence.
+            acc_percentage = max(
+                MIN_SLOWDOWN, round(duration_tts / target_dur, 3)
+            )
+            if acc_percentage > 0.95:
+                acc_percentage = 1.0  # too small to matter, keep natural
         else:
-            # TTS naturally fits within the window; preserve natural speech speed and pause.
             acc_percentage = 1.0
 
         # Format read if need
@@ -1272,24 +1398,56 @@ def accelerate_segments(
         else:
             info_enc = "OGG"
 
-        # Apply acceleration or opposite to the audio file in folder_output folder
+        # Apply acceleration or time-stretch to the audio file in folder_output folder
         if acc_percentage == 1.0 and info_enc == "OGG":
             copy_files(filename, f"{folder_output}{os.sep}audio")
         else:
-            # Chain atempo filters to safely handle any playback rate
             speed = acc_percentage
-            filters = []
-            while speed > 2.0:
-                filters.append("atempo=2.0")
-                speed /= 2.0
-            while speed < 0.5:
-                filters.append("atempo=0.5")
-                speed /= 0.5
-            filters.append(f"atempo={speed:.3f}")
-            filter_str = ",".join(filters)
-            os.system(
-                f'ffmpeg -y -loglevel panic -i {filename} -filter:a "{filter_str}" {folder_output}/{filename}'
-            )
+            # Use high-quality librubberband for time-stretching, maintaining pristine timbre and formants
+            rb_cmd = f'ffmpeg -y -loglevel panic -i "{filename}" -filter:a "rubberband=tempo={speed:.3f}" "{folder_output}/{filename}"'
+            ret = os.system(rb_cmd)
+            if ret != 0 or not os.path.exists(f"{folder_output}/{filename}") or os.path.getsize(f"{folder_output}/{filename}") == 0:
+                # Fallback to atempo if rubberband fails
+                filters = []
+                s = speed
+                while s > 2.0:
+                    filters.append("atempo=2.0")
+                    s /= 2.0
+                while s < 0.5:
+                    filters.append("atempo=0.5")
+                    s /= 0.5
+                filters.append(f"atempo={s:.3f}")
+                filter_str = ",".join(filters)
+                os.system(
+                    f'ffmpeg -y -loglevel panic -i "{filename}" -filter:a "{filter_str}" "{folder_output}/{filename}"'
+                )
+
+        # Hard stop: if the clip is still longer than the speaker's speech
+        # window (speed-up cap reached), cut it at lip closure with a short
+        # fade-out so the voice never runs on after the speaker stops.
+        out_clip = f"{folder_output}/{filename}"
+        try:
+            max_len = max(0.2, duration_true)
+            if os.path.exists(out_clip) and sf.info(out_clip).duration > (
+                max_len + 0.03
+            ):
+                fade = min(0.08, max_len / 4)
+                tmp_clip = out_clip[:-4] + "_cut.ogg"
+                ret = os.system(
+                    f'ffmpeg -y -loglevel panic -i "{out_clip}" '
+                    f'-t {max_len:.3f} -af "afade=t=out:st='
+                    f'{max_len - fade:.3f}:d={fade:.3f}" "{tmp_clip}"'
+                )
+                if ret == 0 and os.path.exists(tmp_clip) and (
+                    os.path.getsize(tmp_clip) > 0
+                ):
+                    os.replace(tmp_clip, out_clip)
+                    logger.warning(
+                        f"Clip {filename} exceeded the speech window "
+                        f"({duration_true:.2f}s); trimmed at lip closure."
+                    )
+        except Exception as error:
+            logger.debug(f"Hard stop skipped: {error}")
 
         if logger.isEnabledFor(logging.DEBUG):
             duration_create = librosa.get_duration(

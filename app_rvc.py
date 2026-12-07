@@ -2,12 +2,15 @@ import os
 import sys
 
 _sys_site = r"C:\Users\shivr\AppData\Local\Programs\Python\Python310\lib\site-packages"
-import importlib.util
-# only borrow the system torch when the venv has none (loading both aborts on duplicate c10)
-if importlib.util.find_spec("torch") is None and os.path.exists(os.path.join(_sys_site, "torch")):
+if os.path.exists(os.path.join(_sys_site, "torch")):
     sys.path.insert(0, _sys_site)
-    sys.path.remove(_sys_site)
-import torch
+    try:
+        import torch
+    finally:
+        if _sys_site in sys.path:
+            sys.path.remove(_sys_site)
+else:
+    import torch
 
 import gradio as gr
 import soni_translate
@@ -100,6 +103,7 @@ from soni_translate.speech_segmentation import (
     find_whisper_models,
     transcribe_speech,
     align_speech,
+    refine_segment_boundaries,
     diarize_speech,
     diarization_models,
 )
@@ -493,7 +497,7 @@ class SoniTranslate(SoniTrCache):
         avoid_overlap=False,
         vocal_refinement=False,
         literalize_numbers=True,
-        segment_duration_limit=15,
+        segment_duration_limit=8,
         diarization_model="pyannote_2.1",
         translate_process=None,
         subtitle_file=None,
@@ -506,7 +510,7 @@ class SoniTranslate(SoniTrCache):
         voice_imitation_method="openvoice",
         dereverb_automatic_xtts=True,
         text_segmentation_scale="sentence",
-        divide_text_segments_by="",
+        divide_text_segments_by=".|?|!",
         soft_subtitles_to_video=True,
         burn_subtitles_to_video=False,
         enable_cache=True,
@@ -597,6 +601,16 @@ class SoniTranslate(SoniTrCache):
 
             )
             warn_disp(wrn_lang, is_gui)
+
+        # Sentence-level sync: always split speech at sentence ends unless the
+        # user supplied their own divider/subtitles (works even if the open
+        # browser page still sends an empty value from an older version).
+        if (
+            text_segmentation_scale == "sentence"
+            and not subtitle_file
+            and not str(divide_text_segments_by or "").strip()
+        ):
+            divide_text_segments_by = ".|?|!"
 
         if tts_voice00[:2].lower() != TRANSLATE_AUDIO_TO[:2].lower():
             wrn_lang = (
@@ -736,7 +750,7 @@ class SoniTranslate(SoniTrCache):
 
             if not self.task_in_cache("refine_vocals", [vocal_refinement], {}):
                 self.vocals = None
-                if vocal_refinement:
+                if vocal_refinement and (torch.cuda.is_available() or os.getenv("SONITR_UVR_CPU", "false").lower() == "true"):
                     try:
                         from soni_translate.mdx_net import process_uvr_task
                         _, _, _, _, file_vocals = process_uvr_task(
@@ -803,6 +817,7 @@ class SoniTranslate(SoniTrCache):
                     text_segmentation_scale in ["word", "character"]
                     or max_speakers > 1
                     or min_speakers > 1
+                    or bool(str(divide_text_segments_by).strip())
                 )
                 if (
                     need_alignment
@@ -854,6 +869,14 @@ class SoniTranslate(SoniTrCache):
                         )
                     except Exception as error:
                         logger.error(str(error))
+
+            # Snap segment start/end to the real speech onset/offset so the
+            # dub opens/closes with the speaker's lips and keeps real pauses.
+            if not subtitle_file and text_segmentation_scale == "sentence":
+                self.result = refine_segment_boundaries(
+                    self.result,
+                    base_audio_wav if not self.vocals else self.vocals,
+                )
 
             if not self.task_in_cache("diarize", [
                 min_speakers,
@@ -1095,7 +1118,7 @@ class SoniTranslate(SoniTrCache):
                         copy.deepcopy(self.result_diarize),
                         voice_imitation_max_segments,
                         voice_imitation_remove_previous,
-                        voice_imitation_vocals_dereverb,
+                        voice_imitation_vocals_dereverb if (torch.cuda.is_available() or os.getenv("SONITR_UVR_CPU", "false").lower() == "true") else False,
                         voice_imitation_method,
                     )
                 except Exception as error:
@@ -1744,6 +1767,8 @@ def create_gui(theme, logs_in_gui=False):
                         ):
                             gr.Markdown(lg_conf["vc_subtitle"])
                             vc_active_info = lg_conf["vc_active_info"]
+                            if not torch.cuda.is_available():
+                                vc_active_info += " | ⚠️ CPU WARNING: Takes 10-15+ mins on CPU! Keep UNCHECKED for fast (<2 min) translation with Edge-TTS Andrew!"
                             voice_imitation_gui = gr.Checkbox(
                                 False,
                                 label=lg_conf["vc_active_label"],
@@ -1772,7 +1797,7 @@ def create_gui(theme, logs_in_gui=False):
                                 interactive=True,
                             )
                             voice_imitation_vocals_dereverb_gui = gr.Checkbox(
-                                True,
+                                False,
                                 label=lg_conf["vc_dereverb_label"],
                                 info=lg_conf["vc_dereverb_info"],
                             )
@@ -1936,7 +1961,7 @@ def create_gui(theme, logs_in_gui=False):
                             segment_duration_limit_gui = gr.Slider(
                                 label=lg_conf["sd_limit_label"],
                                 info=lg_conf["sd_limit_info"],
-                                value=15,
+                                value=8,
                                 step=1,
                                 minimum=1,
                                 maximum=30,
@@ -1991,7 +2016,7 @@ def create_gui(theme, logs_in_gui=False):
                             )
                             divide_text_segments_by_gui = gr.Textbox(
                                 label=lg_conf["divide_text_label"],
-                                value="",
+                                value=".|?|!",
                                 info=lg_conf["divide_text_info"],
                             )
 
